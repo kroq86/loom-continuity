@@ -22,7 +22,7 @@ class ClaimedEvent(TypedDict):
     schema_version: int
     payload: dict[str, Any]
     correlation_id: str | None
-    attempt: int  # 1 on first delivery, 2+ on redelivery
+    attempt: int  # chargeable delivery number; a deferred busy delivery refunds its attempt
     # Fencing token of this claim: increases on every claim of the event.
     # renew/ack/fail with it succeed only while this claim is the current
     # one -- a worker whose lease expired (and the event was claimed again)

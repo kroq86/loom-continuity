@@ -6,6 +6,7 @@ single BEGIN IMMEDIATE transaction, so one event goes to one worker at a
 time; the lease lets another worker take it over if that one dies."""
 
 import json
+import math
 import sqlite3
 import time
 import uuid
@@ -13,6 +14,9 @@ from contextlib import closing
 from datetime import datetime, timezone
 
 from loom_continuity.queue.types import ClaimedEvent, EventStatus
+
+MAX_DEFER_REASON_CHARS = 1000
+MAX_CLAIM_TOKEN = (1 << 63) - 1
 
 
 class SqliteEventQueue:
@@ -110,6 +114,38 @@ class SqliteEventQueue:
             except BaseException:
                 conn.execute("ROLLBACK")
                 raise
+
+    def defer(self, event_id: str, claim_token: int, available_at: float, reason: str) -> bool:
+        """Return a busy delivery to pending at finite epoch time `available_at`, refunding its one attempt.
+
+        Only the current processing claim may do this: a single conditional UPDATE owns both the state change and
+        the refund. Duplicate, unknown, terminal or superseded claims return False without changing anything.
+        A successful defer keeps the event id, payload and claim token; the next claim advances the token even
+        though its attempt number may repeat. Attempts count chargeable deliveries, not physical deliveries.
+        A crash before commit leaves the claim charged; after commit the pending delivery and refund both persist.
+        No lease timing or ordinary fail/backoff policy changes. Deadlines belong to the consumer, not this queue.
+
+        ValueError before writing for a token outside 1..MAX_CLAIM_TOKEN, time outside finite float range or reason exceeding
+        MAX_DEFER_REASON_CHARS. This method requires a token; it has no legacy unconditional mode.
+        """
+        if not isinstance(claim_token, int) or isinstance(claim_token, bool) or not 1 <= claim_token <= MAX_CLAIM_TOKEN:
+            raise ValueError("claim_token must be a positive SQLite integer")
+        if not isinstance(available_at, (int, float)) or isinstance(available_at, bool):
+            raise ValueError("available_at must be a finite epoch time")
+        try:
+            available_at = float(available_at)
+        except OverflowError as e:
+            raise ValueError("available_at must fit a finite float") from e
+        if not math.isfinite(available_at):
+            raise ValueError("available_at must be a finite epoch time")
+        if not isinstance(reason, str) or len(reason) > MAX_DEFER_REASON_CHARS:
+            raise ValueError(f"reason must be a string of at most {MAX_DEFER_REASON_CHARS} characters")
+        with closing(self._connect()) as conn, conn:
+            changed = conn.execute(
+                "UPDATE events SET status = 'pending', attempts = attempts - 1, lease_until = NULL, "
+                "available_at = ?, last_error = ? WHERE event_id = ? AND claim_token = ? "
+                "AND status = 'processing' AND attempts > 0", (available_at, reason, event_id, claim_token))
+            return changed.rowcount == 1
 
     def _fail(self, conn: sqlite3.Connection, event_id: str, error: str, retry: bool,
               claim_token: int | None) -> str:

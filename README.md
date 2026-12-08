@@ -144,6 +144,16 @@ queue.list(status="dead")                       # the dead-letter list, with las
   error for a human to inspect. `fail(..., retry=False)` parks a permanent
   failure (the same input will fail the same way) at once.
 - **No ordering.** A retried event can overtake a newer one.
+- **Busy deferral (0.6).** `defer(event_id, claim_token, available_at, reason)` atomically returns the current
+  processing delivery to pending and refunds one attempt. Its due time is a finite epoch timestamp; the consumer
+  bounds it by its own deadline. A duplicate, stale token or terminal event returns False and changes nothing.
+  Tokens still increase on every claim; attempt numbers can repeat and are not fencing tokens. Ordinary `fail`
+  backoff and max_attempts are unchanged. Defer's reason is limited to 1000 characters.
+- **Upgrade.** No table migration is needed from 0.5. Old implementations of the structural WorkQueue protocol
+  must add defer before they satisfy the 0.6 protocol. Old workers can read the same rows and continue ordinary
+  ack/fail operations, but they still charge busy deliveries as failures. To guarantee free busy deferrals, stop or
+  drain all old workers consuming the affected event types before enabling the new consumer. Never mix legacy
+  unconditional ack/fail consumers with a workflow that relies on claim fencing. Upgrade does not revive dead rows.
 - **References, not payloads.** An event names where the data is (a blob
   path, a row id). The data itself stays in storage.
 - `schema_version` travels with every event, so a consumer can refuse a

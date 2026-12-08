@@ -14,6 +14,10 @@ must tolerate:
                    `renew` (heartbeat), `ack` and `fail` given the token act
                    only while that claim is current -- a worker whose lease
                    expired cannot extend, complete or fail the newer claim.
+    busy delivery  `defer` atomically returns the current processing claim to
+                   pending at an absolute due time, refunding exactly its one
+                   attempt. Repeats and superseded tokens change nothing. Token
+                   increases on every physical claim even when attempt repeats.
 """
 
 from typing import Protocol, runtime_checkable
@@ -33,3 +37,5 @@ class WorkQueue(Protocol):
     def ack(self, event_id: str, claim_token: int | None = None) -> bool: ...
 
     def fail(self, event_id: str, error: str, retry: bool = True, claim_token: int | None = None) -> str: ...
+
+    def defer(self, event_id: str, claim_token: int, available_at: float, reason: str) -> bool: ...

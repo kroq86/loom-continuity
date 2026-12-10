@@ -10,6 +10,10 @@ must tolerate:
     retries        `fail` returns the event after backoff, until
                    max attempts, then it is parked as "dead" with its error;
                    `fail(..., retry=False)` parks a permanent failure at once;
+    bounded        every claim is an attempt, including one whose lease
+                   expired without ack/fail/defer: an event is handed out at
+                   most max attempts times, then parked "dead" (at the next
+                   claim of its type) instead of being redelivered;
     ownership      every claim gets a higher `claim_token` (fencing token);
                    `renew` (heartbeat), `ack` and `fail` given the token act
                    only while that claim is current -- a worker whose lease

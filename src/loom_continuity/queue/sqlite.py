@@ -49,25 +49,52 @@ class SqliteEventQueue:
     def claim(self, types: list[str]) -> ClaimedEvent | None:
         """Lease one available event of the given types: pending and due,
         or processing with an expired lease (its consumer died). None if
-        nothing is ready."""
+        nothing is ready.
+
+        A claim is a chargeable attempt; a lease that expired without ack,
+        fail or defer was one. An event is handed out only while attempts <
+        max_attempts: a ready candidate that has spent them (a consumer that
+        died on its last attempt) is parked "dead" with the error "lease
+        expired after N attempts" in this transaction, and the claim goes on
+        to the next candidate. A pending candidate past a since-lowered
+        max_attempts is parked the same way. Parking is lazy: it happens at
+        the next claim of that type, not when the lease expires."""
         now = time.time()
         marks = ",".join("?" * len(types))
         with closing(self._connect()) as conn:
             conn.isolation_level = None
             conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute(
-                f"SELECT event_id, type, schema_version, payload, correlation_id, attempts, claim_token FROM events "
-                f"WHERE type IN ({marks}) AND ((status = 'pending' AND available_at <= ?) "
-                f"OR (status = 'processing' AND lease_until < ?)) ORDER BY available_at LIMIT 1",
-                (*types, now, now)).fetchone()
-            if row is None:
+            try:
+                row = self._next_claimable(conn, types, marks, now)
+                if row is not None:
+                    conn.execute("UPDATE events SET status = 'processing', attempts = attempts + 1, "
+                                 "lease_until = ?, claim_token = claim_token + 1 WHERE event_id = ?",
+                                 (now + self.lease_s, row[0]))
                 conn.execute("COMMIT")
-                return None
-            conn.execute("UPDATE events SET status = 'processing', attempts = attempts + 1, lease_until = ?, "
-                         "claim_token = claim_token + 1 WHERE event_id = ?", (now + self.lease_s, row[0]))
-            conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+        if row is None:
+            return None
         return ClaimedEvent(event_id=row[0], type=row[1], schema_version=row[2], payload=json.loads(row[3]),
                             correlation_id=row[4], attempt=row[5] + 1, claim_token=row[6] + 1)
+
+    def _next_claimable(self, conn: sqlite3.Connection, types: list[str], marks: str, now: float):
+        """The oldest ready candidate with an attempt left, parking every exhausted one met on the way. Ends:
+        each iteration either returns or moves one row out of the candidate set (to "dead")."""
+        while True:
+            row = conn.execute(
+                f"SELECT event_id, type, schema_version, payload, correlation_id, attempts, claim_token, status "
+                f"FROM events WHERE type IN ({marks}) AND ((status = 'pending' AND available_at <= ?) "
+                f"OR (status = 'processing' AND lease_until < ?)) ORDER BY available_at LIMIT 1",
+                (*types, now, now)).fetchone()
+            if row is None or row[5] < self.max_attempts:
+                return row
+            # processing: the consumer of the last attempt died; pending: max_attempts was lowered since it failed
+            error = (f"lease expired after {row[5]} attempts" if row[7] == EventStatus.PROCESSING
+                     else f"{row[5]} attempts spent (max_attempts {self.max_attempts})")
+            conn.execute("UPDATE events SET status = 'dead', lease_until = NULL, last_error = ? WHERE event_id = ?",
+                         (error, row[0]))
 
     def renew(self, event_id: str, claim_token: int, lease_s: float | None = None) -> bool:
         """Extend this claim's lease (a heartbeat while the work runs). False:

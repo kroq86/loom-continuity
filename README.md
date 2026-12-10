@@ -139,6 +139,10 @@ queue.list(status="dead")                       # the dead-letter list, with las
 - **At-least-once.** A worker that dies after `claim` loses its lease. Once
   the lease expires, another worker claims the same event with `attempt == 2`.
   Consumers must be idempotent.
+- **Bounded redelivery (0.6.1).** An expired lease counts as an attempt. Once
+  `max_attempts` are spent, the next `claim` of that type parks the event as
+  `dead` ("lease expired after N attempts") and hands out the next ready event
+  instead. Before 0.6.1 a consumer that kept dying got the event forever.
 - **Retries.** `fail` returns the event after `base_backoff_s * 2^(attempt-1)`
   seconds. After `max_attempts` failures it is parked as `dead` with its last
   error for a human to inspect. `fail(..., retry=False)` parks a permanent
